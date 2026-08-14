@@ -1,3 +1,5 @@
+
+
 <p align="center">
   <img src="frontend/public/logo.svg" alt="TeamDynamics Logo" width="80" />
 </p>
@@ -244,7 +246,7 @@ cp .env.example .env
 python -m uvicorn main:app --reload --host 0.0.0.0 --port 8000
 ```
 
-> **📝 API Docs:** Swagger UI available at [https://teamdynamics.vercel.app/docs](https://teamdynamics.vercel.app/docs)
+> **📝 API Docs:** Swagger UI available at [http://localhost:8000/docs](http://localhost:8000/docs)
 
 ### 3. Frontend Setup (Next.js)
 
