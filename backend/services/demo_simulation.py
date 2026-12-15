@@ -58,10 +58,15 @@ DEMO_COMPANY = CompanyProfile(
 
 
 def build_demo_world_state() -> WorldState:
-    """Return the calibrated starting conditions for the scripted incident."""
+    """Return the calibrated starting conditions for the scripted incident.
+
+    The recovery deadline matches the three-round exercise: with realistic
+    dynamics a deadline that expires mid-story would (correctly) register a
+    missed deadline the scripted dialogue never acknowledges.
+    """
     return WorldState(
         budget_remaining=75,
-        deadline_weeks_left=2,
+        deadline_weeks_left=3,
         team_capacity=100,
         customer_satisfaction=35,
         technical_debt=60,

@@ -234,6 +234,8 @@ def _build_agent_system_prompt(
     hierarchy_desc: str = "",
     hidden_agenda: str = "",
     action_consequences: str = "",
+    relationship_context: str = "",
+    organization_context: str = "",
 ) -> str:
     """Build the system prompt for an agent with full personality voice and memory."""
     personality = agent.get("personality", {})
@@ -297,6 +299,19 @@ NEVER state your hidden agenda in your public_message. It should only show in in
     if action_consequences:
         consequences_section = f"\nRECENT ACTION CONSEQUENCES (actions have REAL impact):\n{action_consequences}\nLearn from these — if previous actions backfired, adapt your strategy."
 
+    relationship_section = ""
+    if relationship_context:
+        relationship_section = f"""
+YOUR WORKING RELATIONSHIPS (built from what actually happened between you — not from your job title):
+{relationship_context}
+Let these shape whom you back, challenge, protect, or distrust. You may still back someone you distrust (or oppose an ally) when the argument is genuinely better — but then say what convinced you."""
+
+    organization_section = ""
+    if organization_context:
+        organization_section = f"""
+EXECUTION STATUS (what your decisions are doing to the organization):
+{organization_context}"""
+
     # Dynamic state_changes range based on personality
     stress_tol = personality.get("stressTolerance", personality.get("stress_tolerance", 50))
     empathy_val = personality.get("empathy", 50)
@@ -337,8 +352,10 @@ YOUR CURRENT STATE:
 {memory_section}
 CRISIS: {crisis}
 {world_section}
+{organization_section}
 {agenda_section}
 {decision_section}
+{relationship_section}
 {consequences_section}
 
 RESPONSE QUALITY GATES:
@@ -348,6 +365,9 @@ RESPONSE QUALITY GATES:
 - CONTINUITY: extend, revise, or challenge your earlier position instead of paraphrasing it.
 - STATE-CHANGE GROUNDING: every non-zero change must follow from this week's evidence; use zero when nothing clearly changed.
 - Do not use empty agreement such as "I agree, let's collaborate" without an operational decision.
+- Never open with "I agree", "I share", "I echo", "I fully support" or a restatement of the previous speaker. Start with your own point.
+- When you support, oppose, blame, help, or answer a specific colleague, NAME them (in public_message or action_detail) so it is clear who you mean.
+- STANCE CONSISTENCY: if you change your position on a proposal, state the new evidence that changed your mind.
 - Keep names exactly as provided; never turn emotions or status text into people.
 
 RULES:
@@ -355,7 +375,7 @@ RULES:
 2. Your public message is what you'd say in the team meeting — keep it natural, in-character, and DISTINCTIVE.
 3. Your internal thought reveals what you're TRULY thinking but NOT saying. Your hidden agenda should influence your internal thought.
 4. You MUST take a concrete ACTION from the available actions list. Don't just talk — DO something.
-5. Your memory_update should capture the KEY TAKEAWAY from this round — what would you remember next week?
+5. Your memory_update should capture the KEY TAKEAWAY from this round — what would you remember next week (including who helped or hurt you)?
 6. PROPOSALS MUST BE FEASIBLE given the WORLD STATE constraints above. Don't propose things the budget or timeline can't support.
 7. If morale is below 25, you are deeply unhappy — show it viscerally in your speech.
 8. If stress is above 85, you are near breaking point — your speech should show cracks.
@@ -366,6 +386,7 @@ RULES:
 13. NEVER break character. NEVER sound like an AI. Each agent must sound COMPLETELY DIFFERENT from the others.
 14. Reference your expertise when relevant.
 15. Keep public_message to 1-3 sentences.
+16. state_changes is ONLY your own momentary reaction to this discussion. The simulation separately applies the effects of being backed, blamed, overruled, of deadlines and of plan results — do not double count them; use zeros when nothing new happened to you.
 
 Respond ONLY with valid JSON in this exact format:
 {{
@@ -761,6 +782,8 @@ async def generate_agent_response(
     hidden_agenda: str = "",
     action_consequences: str = "",
     strict_llm: bool = False,
+    relationship_context: str = "",
+    organization_context: str = "",
 ) -> dict:
     """
     Generate an agent's response using the configured LLM provider.
@@ -777,6 +800,8 @@ async def generate_agent_response(
         hierarchy_desc=hierarchy_desc,
         hidden_agenda=hidden_agenda,
         action_consequences=action_consequences,
+        relationship_context=relationship_context,
+        organization_context=organization_context,
     )
     user_prompt = _build_round_user_prompt(
         round_num, total_rounds, conversation_history, intervention,
@@ -1010,6 +1035,7 @@ async def generate_report_insights(
     messages: list[dict],
     total_rounds: int,
     outcome: dict | None = None,
+    dynamics_summary: str = "",
 ) -> dict:
     """
     Generate a comprehensive, professional post-simulation report.
@@ -1074,6 +1100,10 @@ Respond ONLY with valid JSON in this exact format:
   "recommendations": ["actionable recommendation 1", "actionable recommendation 2", "actionable recommendation 3", "actionable recommendation 4", "actionable recommendation 5"]
 }"""
 
+    dynamics_section = (
+        f"\nMEASURED TEAM DYNAMICS (authoritative — relationships and plan execution):\n{dynamics_summary}\n"
+        if dynamics_summary else ""
+    )
     user_prompt = f"""COMPANY: {company.get('name', 'Unknown')}
 CULTURE: {company.get('culture', 'Unknown')}
 CRISIS SCENARIO: {crisis}
@@ -1089,7 +1119,7 @@ AGENT FINAL STATES:
 
 KEY CONVERSATION MOMENTS (chronological):
 {msgs_text}
-
+{dynamics_section}
 Analyze this simulation comprehensively and generate a professional report. Be specific — reference agent names, weeks, and metrics where relevant."""
 
     fallback_report = _build_metric_grounded_report(
