@@ -9,6 +9,9 @@ from models.schemas import AgentFullState, AgentReport, ReportResponse
 from services.llm_service import generate_report_insights
 from services.demo_report import build_demo_report_insights
 from models.agent import compute_initial_state
+from services.decision_engine import load_tracker_snapshot
+from services.dynamics_view import build_dynamics_view, dynamics_summary_text
+from services.realism_metrics import compute_realism_scorecard
 
 logger = logging.getLogger(__name__)
 
@@ -292,6 +295,26 @@ async def generate_report(sim_state: dict) -> ReportResponse:
     }
 
     outcome = _outcome_from_messages(messages, agents)
+
+    tracker_snapshot = sim_state.get("tracker_snapshot")
+    if tracker_snapshot is None:
+        try:
+            tracker_snapshot = await load_tracker_snapshot(sim_state["id"])
+        except Exception as error:
+            logger.warning("Could not load decision tracker for report: %s", error)
+            tracker_snapshot = None
+    try:
+        realism = compute_realism_scorecard(
+            agents=agents,
+            messages=messages,
+            metrics_history=metrics_history,
+            tracker=tracker_snapshot,
+        )
+    except Exception as error:  # the report must never fail because of scoring
+        logger.warning("Realism scoring failed: %s", error)
+        realism = {}
+    dynamics = build_dynamics_view(tracker_snapshot, agents) or {}
+
     report_source = "llm"
     if sim_state.get("mode") == "demo":
         report_source = "scripted-mock"
@@ -311,6 +334,7 @@ async def generate_report(sim_state: dict) -> ReportResponse:
             messages=messages_data,
             total_rounds=sim_state.get("total_rounds", 12),
             outcome=outcome,
+            dynamics_summary=dynamics_summary_text(dynamics),
         )
 
     return ReportResponse(
@@ -330,4 +354,6 @@ async def generate_report(sim_state: dict) -> ReportResponse:
         productivity_drop=productivity_drop,
         recommendations=insights.get("recommendations", []),
         timeline=timeline,
+        realism=realism,
+        dynamics=dynamics,
     )

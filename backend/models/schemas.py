@@ -303,4 +303,6 @@ class ReportResponse(BaseModel):
     productivity_drop: int
     recommendations: list[str]
     timeline: list[dict] = []
+    realism: dict = {}  # realism scorecard (see services/realism_metrics.py)
+    dynamics: dict = {}  # relationships, plans and causal chain (realistic engine only)
 
