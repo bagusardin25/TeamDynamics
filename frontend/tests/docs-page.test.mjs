@@ -18,18 +18,15 @@ test("positions TeamDynamics as decision rehearsal instead of certain prediction
   assert.doesNotMatch(pageSource, /Burnout Prediction/);
 });
 
-test("documents the Build Week model boundary and validation evidence", () => {
-  for (const expected of [
-    "OpenAI Build Week",
-    "GPT-5.4",
-    "GPT-5.5",
-    "GPT-5.6",
-    "OpenAI Codex",
-    "gpt-4o-mini",
-    "TestSprite",
-    "deterministic",
-  ]) {
-    assert.match(pageSource, new RegExp(expected.replace(".", "\\."), "i"));
+test("documents the runtime model, the deterministic demo and testing", () => {
+  for (const expected of ["Models &amp; Demo", "gpt-4o-mini", "deterministic", "TestSprite"]) {
+    assert.match(pageSource, new RegExp(expected, "i"));
+  }
+});
+
+test("presents TeamDynamics as a standalone product without hackathon framing", () => {
+  for (const removed of [/Build Week/i, /hackathon/i, /\bjudge/i, /Codex/i, /GPT-5\.\d/]) {
+    assert.doesNotMatch(pageSource, removed);
   }
 });
 
