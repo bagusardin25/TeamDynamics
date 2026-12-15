@@ -18,6 +18,8 @@ import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { getSimulationTimeLabels } from "@/lib/simulation-labels";
 import { toast } from "sonner";
+import { RealismScorecardView, TeamDynamicsSummary } from "@/components/report/ReportDynamics";
+import type { RealismScorecard, TeamDynamics } from "@/lib/team-dynamics";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -65,6 +67,16 @@ interface Report {
   productivity_drop: number;
   recommendations: string[];
   timeline: { round: number; morale: number; stress: number; output: number }[];
+  realism?: RealismScorecard | Record<string, never>;
+  dynamics?: TeamDynamics | Record<string, never>;
+}
+
+function hasRealism(report: Report): report is Report & { realism: RealismScorecard } {
+  return Boolean(report.realism && "dimensions" in report.realism);
+}
+
+function hasDynamics(report: Report): report is Report & { dynamics: TeamDynamics } {
+  return Boolean(report.dynamics && "mode" in report.dynamics);
 }
 
 // Section numbering component
@@ -940,6 +952,22 @@ function ReportContent() {
                 </p>
               </CardContent>
             </Card>
+          </motion.section>
+        )}
+
+        {/* ─── 9. Team Dynamics ─── */}
+        {hasDynamics(report) && (
+          <motion.section initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.5 }}>
+            <SectionHeader number="09" icon={Users} title="Relationships & Execution" subtitle="How working relationships evolved and what the team's decisions did to the organization" />
+            <TeamDynamicsSummary dynamics={report.dynamics} />
+          </motion.section>
+        )}
+
+        {/* ─── 10. Realism Scorecard ─── */}
+        {hasRealism(report) && (
+          <motion.section initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.55 }}>
+            <SectionHeader number="10" icon={Target} title="Simulation Realism" subtitle="Length-invariant checks of how team-like this run behaved" />
+            <RealismScorecardView scorecard={report.realism} />
           </motion.section>
         )}
 

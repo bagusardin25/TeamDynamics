@@ -10,6 +10,8 @@ import {
 } from "lucide-react";
 import type { Metrics, Agent, WorldState, DecisionStatus, MetricsSnapshot } from "@/app/simulation/types";
 import { RadialGauge } from "./RadialGauge";
+import { TeamDynamicsCard } from "./TeamDynamicsCard";
+import type { TeamDynamics } from "@/lib/team-dynamics";
 import { getSimulationTimeLabels } from "@/lib/simulation-labels";
 
 interface MetricsDashboardProps {
@@ -20,6 +22,7 @@ interface MetricsDashboardProps {
   agents: Agent[];
   worldState: WorldState | null;
   decisionStatus: DecisionStatus | null;
+  dynamics?: TeamDynamics | null;
   metricsHistory: MetricsSnapshot[];
   isDemo?: boolean;
 }
@@ -97,10 +100,11 @@ function MiniSparkline({ data, color }: { data: number[]; color: string }) {
 }
 
 export function MetricsDashboard({
-  metrics, prevMetrics, status, currentRound,
-  worldState, decisionStatus, metricsHistory,
+  metrics, prevMetrics, status, currentRound, agents,
+  worldState, decisionStatus, dynamics = null, metricsHistory,
   isDemo = false,
 }: MetricsDashboardProps) {
+  const supportThreshold = decisionStatus?.threshold ?? 3.0;
   const timeLabels = getSimulationTimeLabels(isDemo);
   const loyaltyChange = getMetricDelta(metrics, prevMetrics, "avgLoyalty");
   const cohesionChange = getMetricDelta(metrics, prevMetrics, "teamCohesion");
@@ -261,8 +265,8 @@ export function MetricsDashboard({
                   </p>
                   <div className="flex items-center gap-2 mt-2">
                     <span className="text-[10px] text-muted-foreground">Support:</span>
-                    <Progress value={Math.min(100, (decisionStatus.leadingSupport / 3.0) * 100)} className="h-1 flex-1" />
-                    <span className="text-[10px] font-mono">{decisionStatus.leadingSupport}/3.0</span>
+                    <Progress value={Math.min(100, (decisionStatus.leadingSupport / supportThreshold) * 100)} className="h-1 flex-1" />
+                    <span className="text-[10px] font-mono">{decisionStatus.leadingSupport}/{supportThreshold.toFixed(1)}</span>
                   </div>
                 </div>
               ) : (
@@ -281,6 +285,8 @@ export function MetricsDashboard({
             </CardContent>
           </Card>
         )}
+
+        <TeamDynamicsCard dynamics={dynamics} agents={agents} />
 
         {/* Status Timeline */}
         <div className="pt-2 space-y-3">
