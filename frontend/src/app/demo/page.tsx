@@ -12,7 +12,6 @@ import {
   Loader2,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
   Users,
   Zap,
 } from "lucide-react";
@@ -126,13 +125,6 @@ export default function DemoPage() {
                   <span className="relative inline-flex size-2 rounded-full bg-emerald-400" />
                 </span>
                 Scripted Mock Simulation
-              </Badge>
-              <Badge
-                variant="outline"
-                className="border-violet-500/30 bg-violet-500/10 text-violet-600 dark:text-violet-400"
-              >
-                <Sparkles className="mr-1 size-3" />
-                OpenAI Build Week
               </Badge>
             </div>
 

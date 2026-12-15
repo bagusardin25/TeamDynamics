@@ -52,7 +52,7 @@ const NAV_SECTIONS = [
     icon: BookOpen,
     items: [
       { id: "overview", label: "Overview" },
-      { id: "build-week", label: "OpenAI Build Week" },
+      { id: "models", label: "Models & Demo" },
       { id: "quick-start", label: "Quick Start" },
       { id: "architecture", label: "Architecture" },
     ],
@@ -349,7 +349,6 @@ export default function DocsPage() {
                 <BookOpen className="w-3 h-3 mr-1" />
                 Documentation
               </Badge>
-              <span className="text-xs text-muted-foreground ml-2">Build Week 2026</span>
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2 sm:gap-3">
@@ -476,7 +475,7 @@ export default function DocsPage() {
                 className="bg-primary/20 text-primary border-none mb-4"
               >
                 <Bot className="w-3 h-3 mr-1" />
-                Build Week Documentation
+                Product Documentation
               </Badge>
               <h1 className="text-3xl md:text-5xl font-black tracking-tighter mb-4 leading-tight">
                 TeamDynamics{" "}
@@ -586,17 +585,16 @@ export default function DocsPage() {
             ))}
           </div>
 
-          {/* OpenAI Build Week */}
-          <SectionHeading id="build-week" icon={Cpu}>
-            OpenAI Build Week
+          {/* Models & Demo */}
+          <SectionHeading id="models" icon={Cpu}>
+            Models &amp; Demo
           </SectionHeading>
           <p className="text-muted-foreground leading-relaxed mb-6">
-            During OpenAI Build Week, TeamDynamics was refined into a clearer,
-            safer decision-rehearsal product with a public demo, intervention
-            previews and receipts, replay, comparison, and improved testing.
+            Which models power the agents, and how the public demo runs without
+            an account or API key.
           </p>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4 my-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 my-6">
             <Card className="bg-card/40 border-border/50">
               <CardHeader className="pb-2">
                 <CardTitle className="text-sm flex items-center gap-2">
@@ -613,21 +611,8 @@ export default function DocsPage() {
             <Card className="bg-card/40 border-border/50">
               <CardHeader className="pb-2">
                 <CardTitle className="text-sm flex items-center gap-2">
-                  <Workflow className="w-4 h-4 text-primary" />
-                  Development with Codex
-                </CardTitle>
-              </CardHeader>
-              <CardContent className="text-sm text-muted-foreground leading-relaxed">
-                OpenAI Codex supported development with GPT-5.4 and GPT-5.5,
-                progressing to GPT-5.6 for implementation, debugging, testing,
-                and product refinement. These models are not the application runtime API.
-              </CardContent>
-            </Card>
-            <Card className="bg-card/40 border-border/50">
-              <CardHeader className="pb-2">
-                <CardTitle className="text-sm flex items-center gap-2">
                   <Check className="w-4 h-4 text-primary" />
-                  Reliable Judge Experience
+                  Repeatable Public Demo
                 </CardTitle>
               </CardHeader>
               <CardContent className="text-sm text-muted-foreground leading-relaxed">
@@ -638,27 +623,10 @@ export default function DocsPage() {
             </Card>
           </div>
 
-          <InfoCallout type="tip" title="Testing and recognition">
-            TeamDynamics was developed with Codex-assisted testing and TestSprite.
-            The project also received recognition in a TestSprite hackathon.{" "}
-            <a
-              href="https://x.com/Test_Sprite/status/2048280918125625370?s=20"
-              target="_blank"
-              rel="noreferrer"
-              className="font-medium text-primary underline underline-offset-4"
-            >
-              View the announcement
-            </a>
-            {" · "}
-            <a
-              href="https://www.instagram.com/p/DZtq4vEAT2y/?utm_source=ig_web_button_share_sheet&igsh=MzRlODBiNWFlZA=="
-              target="_blank"
-              rel="noreferrer"
-              className="font-medium text-primary underline underline-offset-4"
-            >
-              View university recognition
-            </a>
-            .
+          <InfoCallout type="tip" title="Testing">
+            Backend and frontend unit tests cover the engine, interventions and
+            reports, and end-to-end browser tests (generated with TestSprite)
+            cover the main product journeys.
           </InfoCallout>
 
           {/* Quick Start */}
