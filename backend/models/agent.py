@@ -49,10 +49,19 @@ def _get_personality_multipliers(personality: dict) -> dict:
     }
 
 
-def apply_state_changes(agent: AgentFullState, changes: StateChanges) -> AgentFullState:
+def apply_state_changes(
+    agent: AgentFullState,
+    changes: StateChanges,
+    *,
+    natural_recovery: bool = True,
+) -> AgentFullState:
     """
     Apply delta state changes to an agent with personality-based weighting.
     Agents with different personalities absorb stress, morale hits, etc. differently.
+
+    ``natural_recovery`` applies the once-per-turn recovery and derived
+    effects; event-driven appraisals pass False so recovery is not counted
+    once per event.
     """
     if agent.has_resigned:
         return agent
@@ -96,6 +105,9 @@ def apply_state_changes(agent: AgentFullState, changes: StateChanges) -> AgentFu
             weighted = changes.productivity  # Gains are unmodified
         agent.state.productivity = clamp(agent.state.productivity + weighted)
 
+    if not natural_recovery:
+        return agent
+
     # ── Natural recovery per round ────────────────────────────────
     # Agents naturally recover a small amount based on stress tolerance
     natural_stress_recovery = int(stress_tolerance / 100 * 4)  # 0–4 per round
@@ -121,10 +133,25 @@ def apply_state_changes(agent: AgentFullState, changes: StateChanges) -> AgentFu
     return agent
 
 
-def check_critical_events(agent: AgentFullState, current_round: int) -> str | None:
+def check_critical_events(
+    agent: AgentFullState,
+    current_round: int,
+    embeddedness: float | None = None,
+    *,
+    burnout_floor: int = 0,
+    burnout_strain: bool = False,
+) -> str | None:
     """
     Check if the agent triggers a critical event.
     Thresholds are now personality-aware — resilient agents hold on longer.
+
+    ``embeddedness`` (0-100, how connected the agent feels to the people who
+    are still on the team) shifts the resignation thresholds: isolated people
+    leave earlier, well-connected people hold on longer (job embeddedness).
+
+    ``burnout_floor`` keeps burnout from driving productivity to zero (people
+    still do some work); ``burnout_strain`` makes burnout erode morale and
+    loyalty (exhaustion turns into cynicism and turnover intention).
     """
     if agent.has_resigned:
         return None
@@ -137,6 +164,15 @@ def check_critical_events(agent: AgentFullState, current_round: int) -> str | No
     # High agreeableness = holds on longer (more tolerant of bad conditions)
     morale_threshold = max(10, 15 - int(agreeableness / 25))  # 10–15
     loyalty_threshold = max(15, 25 - int(agreeableness / 20))  # 15–25
+    if embeddedness is not None:
+        if embeddedness < 45:
+            shift = int(round((45 - embeddedness) / 3))  # up to ~+15
+            morale_threshold += shift
+            loyalty_threshold += shift
+        elif embeddedness > 68:
+            shift = int(round((embeddedness - 68) / 5))  # up to ~-6
+            morale_threshold = max(5, morale_threshold - shift)
+            loyalty_threshold = max(8, loyalty_threshold - shift)
 
     if agent.state.morale <= morale_threshold and agent.state.loyalty <= loyalty_threshold:
         agent.has_resigned = True
@@ -152,7 +188,11 @@ def check_critical_events(agent: AgentFullState, current_round: int) -> str | No
 
     if agent.state.stress >= burnout_threshold:
         penalty = int(15 * (1.5 - stress_tolerance / 100))  # 7–15
-        agent.state.productivity = clamp(agent.state.productivity - penalty)
+        floor = min(burnout_floor, agent.state.productivity)
+        agent.state.productivity = max(floor, clamp(agent.state.productivity - penalty))
+        if burnout_strain:
+            agent.state.morale = clamp(agent.state.morale - 4)
+            agent.state.loyalty = clamp(agent.state.loyalty - 3)
         return (
             f"🔥 {agent.name} ({agent.role}) has hit critical burnout. "
             f"Stress: {agent.state.stress}%. Productivity has dropped significantly."

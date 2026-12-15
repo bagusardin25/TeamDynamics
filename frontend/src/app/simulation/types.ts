@@ -95,6 +95,8 @@ export interface DecisionStatus {
   decidedProposal: string | null;
   leadingProposal: string | null;
   leadingSupport: number;
+  /** Weighted support a proposal needs to pass (scales with team size). */
+  threshold?: number;
   escalationCount: number;
   resignThreats: number;
 }

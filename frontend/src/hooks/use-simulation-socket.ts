@@ -17,6 +17,7 @@ import {
   InterventionReceipt,
   SimulationControlAction,
 } from "@/app/simulation/types";
+import type { TeamDynamics } from "@/lib/team-dynamics";
 import {
   applyIntervention as requestApplyIntervention,
   controlSimulation as requestControlSimulation,
@@ -49,6 +50,7 @@ interface UseSimulationSocketReturn {
   connectionError: string | null;
   worldState: WorldState | null;
   decisionStatus: DecisionStatus | null;
+  dynamics: TeamDynamics | null;
   metricsHistory: MetricsSnapshot[];
   outcome: SimulationOutcome | null;
   interventions: InterventionReceipt[];
@@ -81,6 +83,7 @@ export function useSimulationSocket(
   const [prevMetrics, setPrevMetrics] = useState<Metrics | null>(null);
   const [worldState, setWorldState] = useState<WorldState | null>(null);
   const [decisionStatus, setDecisionStatus] = useState<DecisionStatus | null>(null);
+  const [dynamics, setDynamics] = useState<TeamDynamics | null>(null);
   const [metricsHistory, setMetricsHistory] = useState<MetricsSnapshot[]>([]);
   const [outcome, setOutcome] = useState<SimulationOutcome | null>(null);
   const [interventions, setInterventions] = useState<InterventionReceipt[]>([]);
@@ -156,6 +159,7 @@ export function useSimulationSocket(
           setTypingAgent(null);
           if (payload.worldState) setWorldState(payload.worldState);
           if (payload.decisionStatus) setDecisionStatus(payload.decisionStatus);
+          if (payload.dynamics) setDynamics(payload.dynamics);
           if (payload.metricsHistory) setMetricsHistory(payload.metricsHistory);
         } else if (payload.type === "typing_start") {
           setIsTyping(true);
@@ -187,6 +191,7 @@ export function useSimulationSocket(
           if (payload.status) setStatus(payload.status);
           if (payload.worldState) setWorldState(payload.worldState);
           if (payload.decisionStatus) setDecisionStatus(payload.decisionStatus);
+          if (payload.dynamics) setDynamics(payload.dynamics);
           setIsTyping(false);
           setTypingAgent(null);
         } else if (payload.type === "completed") {
@@ -194,6 +199,7 @@ export function useSimulationSocket(
           setIsTyping(false);
           setTypingAgent(null);
           if (payload.outcome) setOutcome(payload.outcome);
+          if (payload.dynamics) setDynamics(payload.dynamics);
           if (payload.metricsHistory) setMetricsHistory(payload.metricsHistory);
           if (payload.metrics) {
             setPrevMetrics(metricsRef.current);
@@ -353,6 +359,7 @@ export function useSimulationSocket(
     connectionError,
     worldState,
     decisionStatus,
+    dynamics,
     metricsHistory,
     outcome,
     interventions,

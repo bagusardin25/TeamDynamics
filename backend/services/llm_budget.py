@@ -39,9 +39,40 @@ COST_PER_1K_TOKENS: dict[str, dict[str, float]] = {
 }
 
 
+_VERSION_SEPARATORS = ("-", ":", "@")
+
+
+def resolve_pricing(model: str | None) -> dict[str, float]:
+    """Price a model by its family.
+
+    Providers report versioned names (``gpt-4o-mini-2024-07-18``,
+    ``gemini-2.0-flash-001``). An exact lookup missed them and fell back to the
+    much higher default price, overstating spend ~6x for gpt-4o-mini and
+    making the daily cap trip far below the configured dollar amount.
+
+    The longest known family that prefixes the name at a version boundary
+    wins (``gpt-4o-mini-…`` is gpt-4o-mini, not gpt-4o). OpenRouter-style
+    ``vendor/model`` names keep the conservative default on purpose.
+    """
+    if not model:
+        return COST_PER_1K_TOKENS["default"]
+    name = model.lower()
+    if name in COST_PER_1K_TOKENS:
+        return COST_PER_1K_TOKENS[name]
+    best: str | None = None
+    for family in COST_PER_1K_TOKENS:
+        if family == "default" or not name.startswith(family):
+            continue
+        if len(name) > len(family) and name[len(family)] not in _VERSION_SEPARATORS:
+            continue
+        if best is None or len(family) > len(best):
+            best = family
+    return COST_PER_1K_TOKENS[best] if best else COST_PER_1K_TOKENS["default"]
+
+
 def _estimate_cost(model: str, tokens_in: int, tokens_out: int) -> float:
     """Estimate cost in USD based on model and token counts."""
-    pricing = COST_PER_1K_TOKENS.get(model, COST_PER_1K_TOKENS["default"])
+    pricing = resolve_pricing(model)
     cost = (tokens_in / 1000) * pricing["input"] + (tokens_out / 1000) * pricing["output"]
     return round(cost, 6)
 

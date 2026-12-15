@@ -545,10 +545,41 @@ GENERIC_HIDDEN_AGENDAS = [
 ]
 
 
-def get_hidden_agenda(agent_id: str) -> str:
-    """Get a hidden agenda for an agent (preset or random)."""
+def _stable_index(value: str, modulo: int) -> int:
+    """Process-independent hash (Python's ``hash`` is salted per process)."""
+    import hashlib
+
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    return int(digest[:12], 16) % modulo
+
+
+def assign_hidden_agendas(agent_ids: list[str]) -> dict[str, str]:
+    """Give every agent a stable agenda, avoiding duplicates within one team."""
+    assigned: dict[str, str] = {}
+    used: set[int] = set()
+    total = len(GENERIC_HIDDEN_AGENDAS)
+    for agent_id in agent_ids:
+        if agent_id in PRESET_HIDDEN_AGENDAS:
+            assigned[agent_id] = PRESET_HIDDEN_AGENDAS[agent_id]
+            continue
+        index = _stable_index(agent_id, total)
+        if len(used) < total:
+            while index in used:
+                index = (index + 1) % total
+        used.add(index)
+        assigned[agent_id] = GENERIC_HIDDEN_AGENDAS[index]
+    return assigned
+
+
+def get_hidden_agenda(agent_id: str, team_ids: list[str] | None = None) -> str:
+    """Get a hidden agenda for an agent (preset or stable generic).
+
+    The same agent always receives the same agenda — across workers, restarts
+    and rounds — so its secret motive cannot silently change mid-simulation.
+    Passing ``team_ids`` also keeps agendas distinct inside one team.
+    """
     if agent_id in PRESET_HIDDEN_AGENDAS:
         return PRESET_HIDDEN_AGENDAS[agent_id]
-    # Deterministic selection based on agent_id hash for consistency
-    idx = hash(agent_id) % len(GENERIC_HIDDEN_AGENDAS)
-    return GENERIC_HIDDEN_AGENDAS[idx]
+    if team_ids and agent_id in team_ids:
+        return assign_hidden_agendas(list(team_ids))[agent_id]
+    return GENERIC_HIDDEN_AGENDAS[_stable_index(agent_id, len(GENERIC_HIDDEN_AGENDAS))]

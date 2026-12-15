@@ -8,6 +8,7 @@ v2: Integrated with Decision Engine, Memory System, Round Agenda,
 
 from __future__ import annotations
 
+import os
 import uuid
 import json
 import asyncio
@@ -49,8 +50,20 @@ from services.decision_engine import (
     get_tracker, get_tracker_with_restore, persist_tracker,
     process_agent_action, determine_outcome,
     build_outcome_message, cleanup_tracker,
+    process_agent_turn, mark_decision_failed, TeamContext,
+    ACTION_EFFORT, DYNAMICS_LEGACY, DYNAMICS_REALISTIC,
 )
 from services import state_manager
+from services.social_dynamics import (
+    resolve_mentions, derive_turn_interactions, decision_interactions,
+    initiative_interactions, resignation_interactions, apply_interactions,
+)
+from services.organization_dynamics import (
+    activate_initiative, advance_initiative, indecision_drift,
+    organizational_pressure, couple_capacity, apply_world_changes,
+    describe_for_prompt, plan_profile, NO_PLAN_DEADLINE_EFFECTS,
+)
+from models.relationships import RelationshipGraph, traits_of
 from data.presets import CRISIS_SCENARIOS
 from data.round_agenda import get_round_agenda
 from data.world_state import (
@@ -62,6 +75,22 @@ from data.world_state import (
 )
 
 logger = logging.getLogger(__name__)
+
+# "realistic" (default): relationships, event-grounded emotions, executing
+# initiatives and organizational pressure. "legacy": the pre-v3 behaviour,
+# kept for A/B realism benchmarks and as an emergency rollback switch.
+DEFAULT_DYNAMICS = (
+    DYNAMICS_LEGACY
+    if os.getenv("SIMULATION_DYNAMICS", DYNAMICS_REALISTIC).lower() == DYNAMICS_LEGACY
+    else DYNAMICS_REALISTIC
+)
+
+PACING_DELAY_SECONDS = {"slow": 3.0, "normal": 1.5, "fast": 0.5}
+
+# The model's self-reported feelings are kept but damped: in the realistic
+# path most emotional change must come from events that actually happened.
+SELF_REPORT_WEIGHT = 0.5
+SELF_REPORT_LIMIT = 8
 
 # In-memory store for active simulation state (for WebSocket streaming)
 _active_simulations: dict[str, dict] = {}
@@ -80,8 +109,10 @@ async def create_simulation(
     mode: str = "standard",
     runtime_model: str | None = None,
     strict_llm: bool = False,
+    dynamics: str | None = None,
 ) -> str:
     """Create a new simulation and return its ID."""
+    dynamics = dynamics or DEFAULT_DYNAMICS
     sim_id = str(uuid.uuid4())[:8]
 
     crisis_scenario = request.crisis.scenario.value
@@ -148,14 +179,32 @@ async def create_simulation(
         "mode": mode,
         "runtime_model": runtime_model,
         "strict_llm": strict_llm,
+        "dynamics": dynamics,
         "websockets": [],
         'interventions': [],
         'pending_intervention_id': None,
         'step_remaining': 0,
     }
 
+    # Initialize world state for this simulation
+    world = (
+        build_demo_world_state()
+        if mode == "demo"
+        else create_world_state(crisis_scenario, request.params.duration_weeks)
+    )
+    _world_states[sim_id] = world
+
+    tracker = get_tracker(sim_id)
+    tracker.dynamics = dynamics
+    if dynamics == DYNAMICS_REALISTIC:
+        tracker.relationships = RelationshipGraph.seed(agents_cache)
+        await persist_tracker(sim_id)
+
     _metrics_history[sim_id] = []
-    record_metrics_snapshot(sim_id, 0, agents_cache)
+    record_metrics_snapshot(
+        sim_id, 0, agents_cache, world=world,
+        tracker=tracker if dynamics == DYNAMICS_REALISTIC else None,
+    )
     try:
         await db_save_metrics_history(
             sim_id,
@@ -167,15 +216,6 @@ async def create_simulation(
             sim_id,
             error,
         )
-
-
-    # Initialize world state for this simulation
-    world = (
-        build_demo_world_state()
-        if mode == "demo"
-        else create_world_state(crisis_scenario, request.params.duration_weeks)
-    )
-    _world_states[sim_id] = world
 
     # Persist initial world state to DB
     try:
@@ -222,6 +262,7 @@ def _serialize_sim_state(state: dict) -> dict:
         "mode": state.get("mode", "standard"),
         "runtime_model": state.get("runtime_model"),
         "strict_llm": state.get("strict_llm", False),
+        "dynamics": state.get("dynamics", DEFAULT_DYNAMICS),
         'interventions': state.get('interventions', []),
         'pending_intervention_id': state.get('pending_intervention_id'),
         'step_remaining': state.get('step_remaining', 0),
@@ -347,6 +388,7 @@ async def get_simulation_state(sim_id: str) -> dict | None:
         "mode": "standard",
         "runtime_model": None,
         "strict_llm": False,
+        "dynamics": DEFAULT_DYNAMICS,
         "websockets": [],
         'interventions': interventions,
         'pending_intervention_id': pending,
@@ -415,6 +457,7 @@ async def _reconstruct_sim_state(data: dict) -> dict | None:
             "mode": data.get("mode", "standard"),
             "runtime_model": data.get("runtime_model"),
             "strict_llm": data.get("strict_llm", False),
+            "dynamics": data.get("dynamics", DEFAULT_DYNAMICS),
             "websockets": [],
             'interventions': data.get('interventions', []),
             'pending_intervention_id': data.get('pending_intervention_id'),
@@ -626,7 +669,227 @@ async def _wait_for_agent_boundary(state: dict) -> None:
         await asyncio.sleep(0.1)
 
 
+def _is_realistic(state: dict) -> bool:
+    return state.get("dynamics", DEFAULT_DYNAMICS) == DYNAMICS_REALISTIC
+
+
+def _world_diff(before: dict, world: WorldState) -> dict[str, int]:
+    after = world.to_dict()
+    return {key: after[key] - before[key] for key in after if after[key] != before.get(key)}
+
+
+async def _emit_system_message(
+    sim_id: str,
+    state: dict,
+    round_num: int,
+    content: str,
+    new_messages: list[dict],
+    ws_broadcast=None,
+    *,
+    agent_id: str | None = None,
+    agent_name: str | None = None,
+    state_changes: dict | None = None,
+) -> dict:
+    timestamp = datetime.now(timezone.utc).isoformat()
+    msg_id = await save_message(
+        sim_id, round_num, agent_id, agent_name, "system", content,
+        state_changes=state_changes, timestamp=timestamp,
+    )
+    message = {
+        "id": msg_id,
+        "round": round_num,
+        "agent_id": agent_id,
+        "agent_name": agent_name,
+        "type": "system",
+        "content": content,
+        "thought": None,
+        "state_changes": state_changes,
+        "timestamp": timestamp,
+    }
+    state["messages"].append(message)
+    new_messages.append(message)
+    if ws_broadcast:
+        await ws_broadcast(sim_id, message)
+    return message
+
+
+def _apply_team_changes(
+    agents: list[AgentFullState],
+    changes: dict,
+    tracker,
+    round_num: int,
+    cause_type: str,
+    cause: str,
+) -> None:
+    """Apply an organization-level emotional effect to every active person."""
+    state_changes = {
+        key: value for key, value in (changes or {}).items()
+        if key in ("morale", "stress", "loyalty", "productivity") and value
+    }
+    if not state_changes:
+        return
+    for agent in agents:
+        if agent.has_resigned:
+            continue
+        before = agent.state.model_dump()
+        apply_state_changes(agent, StateChanges(**state_changes), natural_recovery=False)
+        after = agent.state.model_dump()
+        tracker.log_cause(
+            round_num, cause_type, cause, agent.id,
+            {key: after[key] - before[key] for key in after},
+        )
+
+
+def _apply_interaction_batch(tracker, graph, interactions, agents, round_num: int) -> list[dict]:
+    records = apply_interactions(
+        graph, interactions, {agent.id: agent for agent in agents}, round_num,
+    )
+    names = {agent.id: agent.name for agent in agents}
+    for record in records:
+        if record["emotion"]:
+            cause = record.get("note") or (
+                f"{record['kind'].replace('_', ' ')} ({names.get(record['actor'], 'a colleague')})"
+            )
+            tracker.log_cause(
+                round_num, "interaction", cause[:1].upper() + cause[1:],
+                record["observer"], record["emotion"],
+            )
+    return records
+
+
+def _apply_set_point(agents: list[AgentFullState], tracker, round_num: int) -> None:
+    """Adaptation: mood and stress drift back toward each person's baseline.
+
+    Hedonic adaptation (morale) and stress homeostasis (people cope, rest and
+    re-normalize) keep sustained pressure meaningful without pinning everyone
+    at 0% or 100% — burnout should be an outcome of *disproportionate* load.
+    """
+    for agent in agents:
+        if agent.has_resigned:
+            continue
+        baseline = compute_initial_state(agent.personality.model_dump(by_alias=True))
+        changes = {
+            "morale": int((baseline["morale"] - agent.state.morale) / 15),
+            "stress": int((baseline["stress"] - agent.state.stress) / 12),
+        }
+        if agent.state.stress < 70 and agent.state.productivity < baseline["productivity"]:
+            # Output comes back once the pressure eases (burnout recovery).
+            changes["productivity"] = int((baseline["productivity"] - agent.state.productivity) / 8)
+        changes = {key: value for key, value in changes.items() if value}
+        if changes:
+            for key, value in changes.items():
+                setattr(agent.state, key, max(0, min(100, getattr(agent.state, key) + value)))
+            tracker.log_cause(
+                round_num, "adaptation", "mood, stress and output drift back toward personal baseline",
+                agent.id, changes,
+            )
+
+
+def _damped_self_report(raw_changes: dict) -> StateChanges:
+    def damp(value) -> int:
+        try:
+            scaled = int(round(float(value or 0) * SELF_REPORT_WEIGHT))
+        except (TypeError, ValueError):
+            scaled = 0
+        return max(-SELF_REPORT_LIMIT, min(SELF_REPORT_LIMIT, scaled))
+
+    return StateChanges(
+        morale=damp(raw_changes.get("morale")),
+        stress=damp(raw_changes.get("stress")),
+        loyalty=damp(raw_changes.get("loyalty")),
+        productivity=damp(raw_changes.get("productivity")),
+    )
+
+
+def _active_ids(agents: list[AgentFullState]) -> list[str]:
+    return [agent.id for agent in agents if not agent.has_resigned]
+
+
+async def _persist_all_agent_states(sim_id: str, agents: list[AgentFullState]) -> None:
+    for agent in agents:
+        await update_agent_state(
+            sim_id, agent.id,
+            agent.state.morale, agent.state.stress,
+            agent.state.loyalty, agent.state.productivity,
+            agent.has_resigned, agent.resigned_week,
+        )
+
+
+async def _advance_organization(
+    *,
+    sim_id: str,
+    state: dict,
+    tracker,
+    graph,
+    world: WorldState,
+    current_round: int,
+    round_effort: list[float],
+    deadline_just_passed: bool,
+    new_messages: list[dict],
+    ws_broadcast,
+) -> None:
+    """End-of-week execution: plans progress, fail or deliver; drift without a plan."""
+    agents = state["agents"]
+    initiative = tracker.active_initiative
+    if initiative is not None:
+        effort = sum(round_effort) / len(round_effort) if round_effort else 1.0
+        result = advance_initiative(
+            initiative, world, agents, current_round, graph,
+            deadline_just_passed=deadline_just_passed,
+            effort=effort,
+            first_week=initiative.round_decided == current_round,
+        )
+        tracker.log_cause(
+            current_round, "initiative",
+            f"executing \"{initiative.summary[:80]}\" (+{result.progress_delta}% progress)",
+            "world", result.world_changes,
+        )
+        _apply_team_changes(
+            agents, result.team_changes, tracker, current_round, "initiative",
+            f"workload of {', '.join(plan_profile(initiative.tags)['labels'])}",
+        )
+        for event in result.events:
+            _apply_interaction_batch(
+                tracker, graph,
+                initiative_interactions(initiative, event, agents),
+                agents, current_round,
+            )
+            if event == "failed":
+                mark_decision_failed(sim_id, current_round, result.message or "plan failed")
+        if result.message:
+            await _emit_system_message(
+                sim_id, state, current_round, result.message, new_messages, ws_broadcast,
+                state_changes={"_initiative": initiative.to_dict()},
+            )
+    elif not any(item.status == "delivered" for item in tracker.initiatives):
+        drift = indecision_drift(world, current_round, state["total_rounds"])
+        if drift:
+            first_drift = not any(entry.get("type") == "indecision" for entry in tracker.ledger)
+            tracker.log_cause(current_round, "indecision", "no agreed plan this week", "world", drift)
+            if first_drift:
+                await _emit_system_message(
+                    sim_id, state, current_round,
+                    "⌛ Still no agreed plan. Every week without a decision now costs customer "
+                    "confidence and reputation.",
+                    new_messages, ws_broadcast,
+                )
+
+    capacity = couple_capacity(world, agents)
+    tracker.log_cause(
+        current_round, "capacity",
+        "team capacity follows headcount and productivity", "world", capacity,
+    )
+
+
 async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
+    """
+    Run a single simulation round. Each agent responds sequentially.
+    Includes: agenda injection, memory, decision tracking and outcomes. In the
+    realistic dynamics path it also evolves relationships from experience,
+    grounds emotions in events, executes decided initiatives against the
+    world state and applies organizational pressure to people.
+    Returns list of new messages produced this round.
+    """
     state_at_boundary = await get_simulation_state(sim_id)
     if (
         state_at_boundary
@@ -635,15 +898,9 @@ async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
         and state_at_boundary.get('step_remaining', 0) <= 0
     ):
         return []
-    """
-    Run a single simulation round. Each agent responds sequentially.
-    Now includes: agenda injection, memory system, decision tracking, and outcome system.
-    Returns list of new messages produced this round.
-    """
     state = await get_simulation_state(sim_id)
     if not state:
         raise ValueError(f"Simulation {sim_id} not found")
-
 
     current_round = state["current_round"] + 1
     state["current_round"] = current_round
@@ -651,6 +908,7 @@ async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
 
     await update_simulation_status(sim_id, "running", current_round)
 
+    realistic = _is_realistic(state)
     new_messages = []
     company = state["company"]
     crisis = state.get("crisis_description", "Unknown crisis")
@@ -659,9 +917,14 @@ async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
     # ── Get round agenda ──────────────────────────────────────────
     agenda = get_round_agenda(current_round, state["total_rounds"], crisis_scenario)
 
-    # ── Get decision context ──────────────────────────────────────
     # ── Get or restore decision tracker ────────────────────────────
     tracker = await get_tracker_with_restore(sim_id)
+    graph = None
+    if realistic:
+        tracker.dynamics = DYNAMICS_REALISTIC
+        if tracker.relationships is None:
+            tracker.relationships = RelationshipGraph.seed(state["agents"])
+        graph = tracker.relationships
     decision_context = tracker.get_decision_summary()
     action_consequences = tracker.get_action_consequences_summary()
 
@@ -671,58 +934,31 @@ async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
     world = _world_states[sim_id]
 
     # Tick world state (deadline approaches, budget burns, etc.)
+    deadline_before = world.deadline_weeks_left
     if current_round > 1:
+        world_before = world.to_dict()
         tick_world_state(world)
+        if realistic:
+            tracker.log_cause(
+                current_round, "tick", "a week passes (deadline, burn rate, debt creep)",
+                "world", _world_diff(world_before, world),
+            )
+    deadline_just_passed = deadline_before > 0 and world.deadline_weeks_left == 0
 
     # ── Phase announcement (broadcast at phase transitions) ───────
     if current_round == 1:
-        # Crisis announcement
         announcement = CRISIS_SCENARIOS.get(crisis_scenario, {}).get("announcement", f"🚨 Crisis: {crisis}")
-
-        msg_id = await save_message(
-            sim_id, current_round, None, None, "system",
-            announcement, timestamp=datetime.now(timezone.utc).isoformat(),
+        await _emit_system_message(
+            sim_id, state, current_round, announcement, new_messages, ws_broadcast,
         )
-        system_msg = {
-            "id": msg_id,
-            "round": current_round,
-            "agent_id": None,
-            "agent_name": None,
-            "type": "system",
-            "content": announcement,
-            "thought": None,
-            "state_changes": None,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-        state["messages"].append(system_msg)
-        new_messages.append(system_msg)
 
-        if ws_broadcast:
-            await ws_broadcast(sim_id, system_msg)
-
-    # Phase transition announcement
     prev_agenda = get_round_agenda(max(1, current_round - 1), state["total_rounds"], crisis_scenario)
     if current_round > 1 and agenda["phase_id"] != prev_agenda["phase_id"]:
-        phase_msg_content = f"📊 Phase Shift → {agenda['phase_name']}: {agenda['phase_description']}"
-        phase_msg_id = await save_message(
-            sim_id, current_round, None, None, "system",
-            phase_msg_content, timestamp=datetime.now(timezone.utc).isoformat(),
+        await _emit_system_message(
+            sim_id, state, current_round,
+            f"📊 Phase Shift → {agenda['phase_name']}: {agenda['phase_description']}",
+            new_messages, ws_broadcast,
         )
-        phase_msg = {
-            "id": phase_msg_id,
-            "round": current_round,
-            "agent_id": None,
-            "agent_name": None,
-            "type": "system",
-            "content": phase_msg_content,
-            "thought": None,
-            "state_changes": None,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-        state["messages"].append(phase_msg)
-        new_messages.append(phase_msg)
-        if ws_broadcast:
-            await ws_broadcast(sim_id, phase_msg)
 
     # ── Roll for random event ─────────────────────────────────────
     random_event = _resolve_round_event(
@@ -732,27 +968,18 @@ async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
         crisis_scenario=crisis_scenario,
     )
     if random_event:
+        world_before = world.to_dict()
         apply_random_event_to_world(world, random_event)
-        event_msg_content = f"🎲 UNEXPECTED EVENT: {random_event.name}\n{random_event.description}"
-        event_msg_id = await save_message(
-            sim_id, current_round, None, None, "system",
-            event_msg_content, timestamp=datetime.now(timezone.utc).isoformat(),
+        if realistic:
+            tracker.log_cause(
+                current_round, "event", random_event.name, "world",
+                _world_diff(world_before, world),
+            )
+        await _emit_system_message(
+            sim_id, state, current_round,
+            f"🎲 UNEXPECTED EVENT: {random_event.name}\n{random_event.description}",
+            new_messages, ws_broadcast,
         )
-        event_msg = {
-            "id": event_msg_id,
-            "round": current_round,
-            "agent_id": None,
-            "agent_name": None,
-            "type": "system",
-            "content": event_msg_content,
-            "thought": None,
-            "state_changes": None,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-        state["messages"].append(event_msg)
-        new_messages.append(event_msg)
-        if ws_broadcast:
-            await ws_broadcast(sim_id, event_msg)
 
         # Apply morale/stress effects to all active agents
         if random_event.morale_effect or random_event.stress_effect:
@@ -762,13 +989,51 @@ async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
             )
             for agent in state["agents"]:
                 if not agent.has_resigned:
-                    apply_state_changes(agent, event_changes)
+                    before = agent.state.model_dump()
+                    apply_state_changes(agent, event_changes, natural_recovery=not realistic)
+                    if realistic:
+                        after = agent.state.model_dump()
+                        tracker.log_cause(
+                            current_round, "event", random_event.name, agent.id,
+                            {key: after[key] - before[key] for key in after},
+                        )
                     await update_agent_state(
                         sim_id, agent.id,
                         agent.state.morale, agent.state.stress,
                         agent.state.loyalty, agent.state.productivity,
                         agent.has_resigned, agent.resigned_week,
                     )
+
+    # ── Realistic: relationships drift, deadlines bite, pressure lands ─
+    if realistic:
+        if current_round > 1:
+            graph.decay({agent.id: traits_of(agent) for agent in state["agents"]})
+        no_plan = (
+            tracker.active_initiative is None
+            and not any(item.status == "delivered" for item in tracker.initiatives)
+        )
+        if deadline_just_passed and no_plan:
+            applied = apply_world_changes(world, NO_PLAN_DEADLINE_EFFECTS)
+            tracker.log_cause(current_round, "deadline", "deadline passed with no agreed plan", "world", applied)
+            await _emit_system_message(
+                sim_id, state, current_round,
+                "⏰ DEADLINE PASSED with no agreed plan. Customers and leadership lose confidence.",
+                new_messages, ws_broadcast,
+            )
+        _apply_team_changes(
+            state["agents"],
+            organizational_pressure(
+                world, tracker.active_initiative,
+                delivered=any(item.status == "delivered" for item in tracker.initiatives),
+            ),
+            tracker, current_round, "pressure",
+            "organizational pressure (deadline, budget, workload, plan results)",
+        )
+        _apply_set_point(state["agents"], tracker, current_round)
+
+    display_names = {agent.id: f"{agent.name} ({agent.role})" for agent in state["agents"]}
+    team_ids = [agent.id for agent in state["agents"]]
+    round_effort: list[float] = []
 
     # ── Each agent responds ───────────────────────────────────────
     exchange_count = 2 if state.get("mode") == "demo" else 1
@@ -781,6 +1046,10 @@ async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
         await _wait_for_agent_boundary(state)
         if agent.has_resigned:
             continue
+
+        team = TeamContext.build(state["agents"], graph) if realistic else None
+        if realistic:
+            decision_context = tracker.get_decision_summary(team)
 
         # Build agent dict for LLM
         agent_dict = {
@@ -813,7 +1082,6 @@ async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
         try:
             raw_memory = await get_agent_memory(sim_id, agent.id)
             memory_list = json.loads(raw_memory) if raw_memory else []
-            # Format as readable text (last 8 memories for richer context)
             memory_text = "\n".join(
                 f"- Week {m.get('round', '?')}: {m.get('memory', '')}"
                 for m in memory_list[-8:]
@@ -835,10 +1103,22 @@ async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
             "decision_context": decision_context,
             "world_state_text": world.to_prompt_text(),
             "hierarchy_desc": get_hierarchy_description(agent.role),
-            "hidden_agenda": get_hidden_agenda(agent.id),
+            "hidden_agenda": get_hidden_agenda(agent.id, team_ids),
             "action_consequences": action_consequences,
             "strict_llm": state.get("strict_llm", False),
         }
+        if realistic:
+            active_ids = _active_ids(state["agents"])
+            visible_plan = tracker.latest_initiative
+            if visible_plan is not None and visible_plan.status == "failed":
+                visible_plan = None
+            llm_request["relationship_context"] = graph.describe_for(
+                agent.id, display_names, active_ids,
+            )
+            llm_request["organization_context"] = describe_for_prompt(
+                visible_plan, agent.id, world, current_round, state["total_rounds"],
+                past=[item for item in tracker.initiatives if item.status == "failed"],
+            )
         llm_response = await _resolve_agent_response(
             state=state,
             agent=agent_dict,
@@ -850,20 +1130,41 @@ async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
         # ── Extract data ──────────────────────────────────────────
         public_msg = llm_response.get("public_message", "*stays silent*")
         internal_thought = llm_response.get("internal_thought", "...")
-        raw_changes = llm_response.get("state_changes", {})
+        raw_changes = llm_response.get("state_changes", {}) or {}
         memory_update = llm_response.get("memory_update", "")
         action = llm_response.get("action", "do_nothing")
         action_detail = llm_response.get("action_detail", "")
 
-        state_changes = StateChanges(
-            morale=raw_changes.get("morale", 0),
-            stress=raw_changes.get("stress", 0),
-            loyalty=raw_changes.get("loyalty", 0),
-            productivity=raw_changes.get("productivity", 0),
-        )
+        if realistic:
+            state_changes = _damped_self_report(raw_changes)
+        else:
+            state_changes = StateChanges(
+                morale=raw_changes.get("morale", 0),
+                stress=raw_changes.get("stress", 0),
+                loyalty=raw_changes.get("loyalty", 0),
+                productivity=raw_changes.get("productivity", 0),
+            )
 
         # ── Apply state changes ───────────────────────────────────
+        before_turn = agent.state.model_dump()
         apply_state_changes(agent, state_changes)
+        if realistic:
+            after_turn = agent.state.model_dump()
+            tracker.log_cause(
+                current_round, "self_report", "reacted to this week's discussion", agent.id,
+                {key: after_turn[key] - before_turn[key] for key in after_turn},
+            )
+            if agent.state.stress > 85:
+                # Sustained exhaustion wears down morale and commitment.
+                before_exhaustion = agent.state.model_dump()
+                apply_state_changes(
+                    agent, StateChanges(morale=-2, loyalty=-1), natural_recovery=False,
+                )
+                after_exhaustion = agent.state.model_dump()
+                tracker.log_cause(
+                    current_round, "exhaustion", "running on empty (stress above 85%)", agent.id,
+                    {key: after_exhaustion[key] - before_exhaustion[key] for key in after_exhaustion},
+                )
 
         # ── Update DB agent state ─────────────────────────────────
         await update_agent_state(
@@ -879,7 +1180,6 @@ async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
                 "round": current_round,
                 "memory": memory_update,
             })
-            # Keep only last 8 memories to prevent unbounded growth
             memory_list = memory_list[-8:]
             try:
                 await update_agent_memory(sim_id, agent.id, json.dumps(memory_list))
@@ -888,10 +1188,69 @@ async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
 
         # ── Process action through Decision Engine ────────────────
         agent_display_name = f"{agent.name} ({agent.role})"
-        decision_msg = process_agent_action(
-            sim_id, current_round, agent_display_name, agent.role,
-            action, action_detail, world=world,
-        )
+        decided_now = None
+        if realistic:
+            mentioned = resolve_mentions(
+                f"{action_detail} {public_msg}", state["agents"], exclude_id=agent.id,
+            )
+            turn = process_agent_turn(
+                sim_id, current_round, agent_display_name, agent.role,
+                action, action_detail, world=world,
+                agent_id=agent.id, team=team,
+                mentioned_ids=mentioned, message_text=public_msg,
+            )
+            decision_msg = turn.system_message
+            entry = turn.log_entry or {}
+            entry["llm_delta"] = {
+                key: raw_changes.get(key, 0)
+                for key in ("morale", "stress", "loyalty", "productivity")
+            }
+            if turn.target_proposal is not None and turn.target_proposal.proposer_id:
+                entry["prior_alignment"] = round(
+                    graph.alignment(agent.id, turn.target_proposal.proposer_id), 1
+                )
+            live_decision = (
+                tracker.decided_proposal
+                if tracker.decided_proposal is not None and turn.decided is None
+                else None
+            )
+            interactions = derive_turn_interactions(
+                actor=agent, action=action, turn=turn,
+                mentioned_ids=mentioned, agents=state["agents"],
+                graph=graph, decided_proposal=live_decision,
+            )
+            if turn.decided is not None:
+                interactions.extend(decision_interactions(turn.decided))
+            records = _apply_interaction_batch(
+                tracker, graph, interactions, state["agents"], current_round,
+            )
+            entry["interactions"] = [
+                {"observer": record["observer"], "kind": record["kind"]}
+                for record in records
+            ]
+            round_effort.append(ACTION_EFFORT.get(action, 1.0))
+            if turn.decided is not None:
+                decided_now, applied = activate_initiative(
+                    turn.decided, world, current_round, state["agents"], graph,
+                )
+                tracker.initiatives.append(decided_now)
+                tracker.log_cause(
+                    current_round, "decision",
+                    f"plan adopted: \"{turn.decided.summary[:80]}\"", "world", applied,
+                )
+                decision_msg = (
+                    f"{decision_msg}\n🛠️ Execution starts — "
+                    f"{', '.join(plan_profile(decided_now.tags)['labels'])}; "
+                    f"team commitment {round(decided_now.commitment * 100)}%, "
+                    f"feasibility {round(decided_now.feasibility * 100)}%."
+                )
+                if decided_now.feasibility_notes:
+                    decision_msg += f" Constraints: {'; '.join(decided_now.feasibility_notes)}."
+        else:
+            decision_msg = process_agent_action(
+                sim_id, current_round, agent_display_name, agent.role,
+                action, action_detail, world=world,
+            )
 
         # ── Save public message ───────────────────────────────────
         changes_dict = {
@@ -927,53 +1286,36 @@ async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
 
         # ── Broadcast decision engine events ──────────────────────
         if decision_msg:
-            dec_msg_id = await save_message(
-                sim_id, current_round, None, None, "system",
-                decision_msg, timestamp=datetime.now(timezone.utc).isoformat(),
+            await _emit_system_message(
+                sim_id, state, current_round, decision_msg, new_messages, ws_broadcast,
+                state_changes=(
+                    {"_initiative": decided_now.to_dict()} if decided_now is not None else None
+                ),
             )
-            dec_sys_msg = {
-                "id": dec_msg_id,
-                "round": current_round,
-                "agent_id": None,
-                "agent_name": None,
-                "type": "system",
-                "content": decision_msg,
-                "thought": None,
-                "state_changes": None,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-            state["messages"].append(dec_sys_msg)
-            new_messages.append(dec_sys_msg)
-            if ws_broadcast:
-                await ws_broadcast(sim_id, dec_sys_msg)
-
-            # Update decision context for next agent in this round
-            decision_context = tracker.get_decision_summary()
+            decision_context = tracker.get_decision_summary(team) if realistic else tracker.get_decision_summary()
 
         # ── Check for critical events ─────────────────────────────
-        critical = check_critical_events(agent, current_round)
-        if critical:
-            crit_msg_id = await save_message(
-                sim_id, current_round, agent.id, agent_display_name,
-                "system", critical,
-                timestamp=datetime.now(timezone.utc).isoformat(),
+        embeddedness = (
+            graph.embeddedness(agent.id, _active_ids(state["agents"])) if realistic else None
+        )
+        before_critical = agent.state.model_dump()
+        critical = check_critical_events(
+            agent, current_round, embeddedness=embeddedness,
+            burnout_floor=25 if realistic else 0,
+            burnout_strain=realistic,
+        )
+        if realistic and critical:
+            after_critical = agent.state.model_dump()
+            tracker.log_cause(
+                current_round, "burnout" if agent.state.stress >= 90 else "critical",
+                critical.split(".")[0][:120], agent.id,
+                {key: after_critical[key] - before_critical[key] for key in after_critical},
             )
-            crit_msg = {
-                "id": crit_msg_id,
-                "round": current_round,
-                "agent_id": agent.id,
-                "agent_name": agent_display_name,
-                "type": "system",
-                "content": critical,
-                "thought": None,
-                "state_changes": None,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            }
-            state["messages"].append(crit_msg)
-            new_messages.append(crit_msg)
-
-            if ws_broadcast:
-                await ws_broadcast(sim_id, crit_msg)
+        if critical:
+            await _emit_system_message(
+                sim_id, state, current_round, critical, new_messages, ws_broadcast,
+                agent_id=agent.id, agent_name=agent_display_name,
+            )
 
             # Update DB if resigned
             if agent.has_resigned:
@@ -984,7 +1326,18 @@ async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
                     True, agent.resigned_week,
                 )
                 # Resignation affects world state
+                world_before = world.to_dict()
                 apply_resignation_to_world(world, len(state["agents"]))
+                if realistic:
+                    tracker.log_cause(
+                        current_round, "resignation", f"{agent.name} resigned", "world",
+                        _world_diff(world_before, world),
+                    )
+                    _apply_interaction_batch(
+                        tracker, graph,
+                        resignation_interactions(agent, state["agents"], graph),
+                        state["agents"], current_round,
+                    )
 
         if state.get('step_remaining', 0) > 0:
             state['step_remaining'] -= 1
@@ -998,20 +1351,38 @@ async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
                 await _sync_sim_to_redis(sim_id)
 
         # Pacing delay between agent responses
-        pacing_delay = {"slow": 3.0, "normal": 1.5, "fast": 0.5}
-        await asyncio.sleep(pacing_delay.get(state.get("pacing", "normal"), 1.5))
+        await asyncio.sleep(
+            PACING_DELAY_SECONDS.get(state.get("pacing", "normal"), PACING_DELAY_SECONDS["normal"])
+        )
+
+    # ── Realistic: the week's work lands on the organization ───────
+    if realistic:
+        await _advance_organization(
+            sim_id=sim_id,
+            state=state,
+            tracker=tracker,
+            graph=graph,
+            world=world,
+            current_round=current_round,
+            round_effort=round_effort,
+            deadline_just_passed=deadline_just_passed,
+            new_messages=new_messages,
+            ws_broadcast=ws_broadcast,
+        )
+        await _persist_all_agent_states(sim_id, state["agents"])
 
     # Record metrics snapshot for this round
-    record_metrics_snapshot(sim_id, current_round, state["agents"])
+    record_metrics_snapshot(
+        sim_id, current_round, state["agents"], world=world,
+        tracker=tracker if realistic else None,
+    )
 
     # ── Persist all in-memory state to DB ──────────────────────────
     await _persist_round_state(sim_id)
 
     # ── Check simulation end conditions ───────────────────────────
-
-    # Check if all agents resigned → immediate end
     active_agents = [a for a in state["agents"] if not a.has_resigned]
-    if not active_agents:
+    if not active_agents or current_round >= state["total_rounds"]:
         state["status"] = SimulationStatus.COMPLETED
         await update_simulation_status(sim_id, "completed", current_round)
 
@@ -1023,69 +1394,15 @@ async def run_simulation_round(sim_id: str, ws_broadcast=None) -> list[dict]:
             "title": outcome.title,
             "description": outcome.description,
         }
-
-        end_msg_id = await save_message(
-            sim_id, current_round, None, None, "system",
-            outcome_msg, state_changes={"outcome": outcome_data},
-            timestamp=datetime.now(timezone.utc).isoformat(),
+        await _emit_system_message(
+            sim_id, state, current_round, outcome_msg, new_messages, ws_broadcast,
+            state_changes={"outcome": outcome_data},
         )
-        end_msg = {
-            "id": end_msg_id, "round": current_round,
-            "agent_id": None, "agent_name": None,
-            "type": "system",
-            "content": outcome_msg,
-            "thought": None, "state_changes": {"outcome": outcome_data},
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-        state["messages"].append(end_msg)
-        new_messages.append(end_msg)
-        if ws_broadcast:
-            await ws_broadcast(sim_id, end_msg)
 
+        # Final persist BEFORE releasing in-memory trackers/world state.
+        await _persist_round_state(sim_id)
         cleanup_tracker(sim_id)
         cleanup_events(sim_id)
-        # Final persist before cleanup of in-memory world state
-        await _persist_round_state(sim_id)
-        _world_states.pop(sim_id, None)
-        return new_messages
-
-    # Check if simulation reached final round
-    if current_round >= state["total_rounds"]:
-        state["status"] = SimulationStatus.COMPLETED
-        await update_simulation_status(sim_id, "completed", current_round)
-
-        # ── Determine and broadcast outcome ───────────────────────
-        outcome = determine_outcome(sim_id, state["agents"], state["total_rounds"], current_round, world)
-        outcome_msg = build_outcome_message(outcome, world)
-
-        outcome_data = {
-            "id": outcome.id,
-            "emoji": outcome.emoji,
-            "title": outcome.title,
-            "description": outcome.description,
-        }
-        end_msg_id = await save_message(
-            sim_id, current_round, None, None, "system",
-            outcome_msg, state_changes={"outcome": outcome_data},
-            timestamp=datetime.now(timezone.utc).isoformat(),
-        )
-        end_msg = {
-            "id": end_msg_id, "round": current_round,
-            "agent_id": None, "agent_name": None,
-            "type": "system",
-            "content": outcome_msg,
-            "thought": None, "state_changes": {"outcome": outcome_data},
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-        state["messages"].append(end_msg)
-        new_messages.append(end_msg)
-        if ws_broadcast:
-            await ws_broadcast(sim_id, end_msg)
-
-        cleanup_tracker(sim_id)
-        cleanup_events(sim_id)
-        # Final persist before cleanup of in-memory world state
-        await _persist_round_state(sim_id)
         _world_states.pop(sim_id, None)
 
     return new_messages
@@ -1278,6 +1595,24 @@ async def _save_intervention_message(
     return message
 
 
+def _log_intervention_causes(sim_id: str, state: dict, record: dict, *, sign: int) -> None:
+    """Record management interventions (and their undo) in the causal ledger."""
+    if not _is_realistic(state):
+        return
+    tracker = get_tracker(sim_id)
+    grouped: dict[str, dict[str, int]] = {}
+    for effect in record.get('actual_effects', []):
+        scope = effect.get('scope', 'project')
+        target = scope.split(':', 1)[1] if scope.startswith('agent:') else 'world'
+        grouped.setdefault(target, {})[effect['key']] = sign * effect.get('delta', 0)
+    verb = 'Management intervention' if sign > 0 else 'Undo of intervention'
+    for target, deltas in grouped.items():
+        tracker.log_cause(
+            state.get('current_round', 0), 'intervention',
+            f"{verb}: {record.get('command', '')}"[:200], target, deltas,
+        )
+
+
 def _intervention_event_effects(effects: list[dict]) -> list[dict]:
     '''Map receipt effects to the compact typed event presentation contract.'''
     negative_metrics = {'stress', 'technical_debt'}
@@ -1337,6 +1672,7 @@ async def process_intervention(
         raise ValueError('This intervention requires explicit confirmation')
 
     record = apply_intervention_preview(state, world, preview)
+    _log_intervention_causes(sim_id, state, record, sign=1)
     content = (
         'Management intervention applied: '
         + record['command']
@@ -1391,6 +1727,7 @@ async def undo_intervention(
 
     record['status'] = 'undone'
     state['pending_intervention_id'] = None
+    _log_intervention_causes(sim_id, state, record, sign=-1)
     await _persist_intervention_state(sim_id, state, world)
     await _save_intervention_message(
         sim_id,
@@ -1434,8 +1771,15 @@ async def control_simulation(
     }
 
 
-def compute_metrics(agents: list[AgentFullState]) -> dict:
-    """Compute aggregate simulation metrics with enhanced data."""
+def compute_metrics(
+    agents: list[AgentFullState],
+    relationships: RelationshipGraph | None = None,
+) -> dict:
+    """Compute aggregate simulation metrics with enhanced data.
+
+    When a relationship graph is available, team cohesion blends emotional
+    alignment with relational cohesion (mutual trust minus polarization).
+    """
     active = [a for a in agents if not a.has_resigned]
     if not active:
         return {
@@ -1456,6 +1800,10 @@ def compute_metrics(agents: list[AgentFullState]) -> dict:
     stress_dispersion = max(stress_values) - min(stress_values) if len(stress_values) > 1 else 0
     alignment_score = max(0, 100 - (morale_dispersion + stress_dispersion) // 2)
     team_cohesion = (avg_loyalty + avg_morale + alignment_score) // 3
+    if relationships is not None:
+        relational = relationships.cohesion([a.id for a in active]).get("index")
+        if relational is not None:
+            team_cohesion = int(round((team_cohesion + relational) / 2))
 
     return {
         "avgMorale": avg_morale,
@@ -1467,12 +1815,20 @@ def compute_metrics(agents: list[AgentFullState]) -> dict:
     }
 
 
-def record_metrics_snapshot(sim_id: str, round_num: int, agents: list[AgentFullState]):
-    """Record a metrics snapshot for the timeline chart."""
+def record_metrics_snapshot(
+    sim_id: str,
+    round_num: int,
+    agents: list[AgentFullState],
+    *,
+    world: WorldState | None = None,
+    tracker=None,
+):
+    """Record a metrics snapshot for the timeline chart and realism scoring."""
     if sim_id not in _metrics_history:
         _metrics_history[sim_id] = []
-    metrics = compute_metrics(agents)
-    _metrics_history[sim_id].append({
+    graph = getattr(tracker, "relationships", None) if tracker is not None else None
+    metrics = compute_metrics(agents, graph)
+    snapshot = {
         "round": round_num,
         "morale": metrics["avgMorale"],
         "stress": metrics["avgStress"],
@@ -1487,7 +1843,25 @@ def record_metrics_snapshot(sim_id: str, round_num: int, agents: list[AgentFullS
             }
             for agent in agents
         },
-    })
+    }
+    if world is not None:
+        snapshot["world"] = world.to_dict()
+    if graph is not None:
+        active_ids = [agent.id for agent in agents if not agent.has_resigned]
+        snapshot["relationships"] = graph.snapshot(active_ids)
+        snapshot["relational_cohesion"] = graph.cohesion(active_ids)
+    if tracker is not None and getattr(tracker, "latest_initiative", None) is not None:
+        initiative = tracker.latest_initiative
+        snapshot["initiative"] = {
+            "summary": initiative.summary,
+            "status": initiative.status,
+            "progress": round(initiative.progress, 1),
+            "commitment": initiative.commitment,
+            "feasibility": initiative.feasibility,
+            "tags": list(initiative.tags),
+            "late": initiative.late,
+        }
+    _metrics_history[sim_id].append(snapshot)
 
 
 def get_metrics_history(sim_id: str) -> list[dict]:

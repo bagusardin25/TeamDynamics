@@ -277,3 +277,30 @@ def test_legacy_websocket_style_apply_defaults_to_all_team(monkeypatch):
     assert receipt['target']['kind'] == 'all_team'
     assert receipt['semantics'] == 'preset'
     assert all(agent.state.morale > 60 for agent in state['agents'])
+
+
+def test_interventions_and_undo_are_recorded_in_the_causal_ledger(monkeypatch):
+    from services.decision_engine import cleanup_tracker, get_tracker
+
+    state = _state('sim-ledger')
+    state['dynamics'] = 'realistic'
+    _install_state(monkeypatch, state, WorldState())
+    cleanup_tracker('sim-ledger')
+    try:
+        request = _request()
+        preview = asyncio.run(engine.preview_intervention(state['id'], request))
+        request.preview_token = preview['preview_token']
+        request.confirmed = True
+        receipt = asyncio.run(engine.process_intervention(state['id'], request=request))
+        asyncio.run(engine.undo_intervention(state['id'], receipt['id']))
+
+        entries = [e for e in get_tracker('sim-ledger').ledger if e['type'] == 'intervention']
+        assert [e['target'] for e in entries] == ['alex', 'alex']
+        applied, undone = entries
+        assert applied['cause'].startswith('Management intervention')
+        assert undone['cause'].startswith('Undo of intervention')
+        assert all(undone['deltas'][key] == -value for key, value in applied['deltas'].items())
+    finally:
+        cleanup_tracker('sim-ledger')
+        engine._active_simulations.pop('sim-ledger', None)
+        engine._world_states.pop('sim-ledger', None)

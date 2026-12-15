@@ -64,17 +64,50 @@ def _get_world_state_data(sim_id: str) -> dict | None:
 
 def _get_decision_status(sim_id: str) -> dict:
     """Get decision tracking status for a simulation."""
+    from services.decision_engine import DYNAMICS_REALISTIC, TeamContext
+    from services.simulation_engine import _active_simulations
+
     tracker = get_tracker(sim_id)
     leading = tracker.get_leading_proposal()
+    threshold = 3.0
+    leading_support = leading.weighted_support if leading else 0
+    state = _active_simulations.get(sim_id)
+    if tracker.dynamics == DYNAMICS_REALISTIC and state:
+        team = TeamContext.build(state["agents"], tracker.relationships)
+        threshold = team.threshold
+        open_ranked = sorted(
+            tracker.open_proposals(),
+            key=lambda p: p.weighted_support_with(team.influence_by_name),
+            reverse=True,
+        )
+        leading = open_ranked[0] if open_ranked else None
+        leading_support = leading.weighted_support_with(team.influence_by_name) if leading else 0
+    decided = tracker.decided_proposal
     return {
         "proposalCount": len(tracker.proposals),
-        "hasDecision": tracker.decided_proposal is not None,
-        "decidedProposal": tracker.decided_proposal.summary if tracker.decided_proposal else None,
+        "hasDecision": decided is not None,
+        "decidedProposal": decided.summary if decided else None,
         "leadingProposal": leading.summary if leading else None,
-        "leadingSupport": round(leading.weighted_support, 1) if leading else 0,
+        "leadingSupport": round(max(0.0, leading_support), 1) if leading else 0,
+        "threshold": round(threshold, 1),
         "escalationCount": tracker.escalation_count,
         "resignThreats": len(tracker.resign_threats),
     }
+
+
+def _get_dynamics_data(sim_id: str, state: dict | None) -> dict | None:
+    """Live relationships / plan view (realistic engine only, no side effects)."""
+    from services.decision_engine import _decision_trackers
+    from services.dynamics_view import build_dynamics_view
+
+    tracker = _decision_trackers.get(sim_id)
+    if tracker is None or not state:
+        return None
+    try:
+        return build_dynamics_view(tracker, state["agents"], ledger_limit=8)
+    except Exception as error:
+        logger.debug("Dynamics view failed for %s: %s", sim_id, error)
+        return None
 
 
 async def broadcast_message(sim_id: str, message: dict):
@@ -110,6 +143,7 @@ async def broadcast_message(sim_id: str, message: dict):
         "status": state["status"].value if state and isinstance(state["status"], SimulationStatus) else "running",
         "worldState": _get_world_state_data(sim_id),
         "decisionStatus": _get_decision_status(sim_id),
+        "dynamics": _get_dynamics_data(sim_id, state),
         'interventions': get_public_interventions(state) if state else [],
         'control': {
             'status': (
@@ -292,12 +326,23 @@ async def _run_simulation_background(sim_id: str):
                     }
                     break
 
+        dynamics_data = None
+        try:
+            from services.decision_engine import load_tracker_snapshot
+            from services.dynamics_view import build_dynamics_view
+
+            snapshot = await load_tracker_snapshot(sim_id)
+            dynamics_data = build_dynamics_view(snapshot, state["agents"]) if state else None
+        except Exception as error:
+            logger.debug("Completion dynamics unavailable for %s: %s", sim_id, error)
+
         connections = _ws_connections.get(sim_id, [])
         dead = []
         for ws in connections:
             try:
                 await ws.send_json({
                     "type": "completed",
+                    "dynamics": dynamics_data,
                     "simulation_id": sim_id,
                     "outcome": outcome_data,
                     "metricsHistory": metrics_history,
@@ -409,6 +454,7 @@ async def simulation_websocket(websocket: WebSocket, sim_id: str):
             **_runtime_metadata(state),
             "worldState": _get_world_state_data(sim_id),
             "decisionStatus": _get_decision_status(sim_id),
+            "dynamics": _get_dynamics_data(sim_id, state),
             "metricsHistory": get_metrics_history(sim_id),
             'interventions': get_public_interventions(state),
             'control': {

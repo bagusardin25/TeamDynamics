@@ -249,6 +249,35 @@ async def get_report(sim_id: str):
     return report_dict
 
 
+@router.get("/{sim_id}/realism")
+async def get_realism(sim_id: str):
+    """Realism scorecard and social/organizational dynamics for a simulation.
+
+    Works while the simulation is running and after it completes. Every
+    dimension is length-invariant (rates and correlations, never counts).
+    """
+    from services.decision_engine import load_tracker_snapshot
+    from services.dynamics_view import build_dynamics_view
+    from services.realism_metrics import compute_realism_scorecard
+
+    state = await get_simulation_state(sim_id)
+    if not state:
+        raise HTTPException(status_code=404, detail="Simulation not found")
+    tracker = await load_tracker_snapshot(sim_id)
+    return {
+        "simulation_id": sim_id,
+        "dynamics_mode": state.get("dynamics"),
+        "current_round": state.get("current_round", 0),
+        "scorecard": compute_realism_scorecard(
+            agents=state["agents"],
+            messages=state["messages"],
+            metrics_history=get_metrics_history(sim_id),
+            tracker=tracker,
+        ),
+        "dynamics": build_dynamics_view(tracker, state["agents"]),
+    }
+
+
 @router.post("/compare")
 async def compare_simulations(body: dict):
     """Compare 2-3 completed simulations side-by-side.

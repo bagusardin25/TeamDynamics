@@ -40,6 +40,7 @@ function SimulationContent() {
     connectionError,
     worldState,
     decisionStatus,
+    dynamics,
     metricsHistory,
     outcome,
     interventions,
@@ -166,6 +167,7 @@ function SimulationContent() {
           agents={agents}
           worldState={worldState}
           decisionStatus={decisionStatus}
+          dynamics={dynamics}
           metricsHistory={metricsHistory}
           isDemo={isDemo}
         />
